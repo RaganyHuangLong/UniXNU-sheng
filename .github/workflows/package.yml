@@ -47,6 +47,11 @@ on:
         description: "Required SHA-256 when data_seed_url is supplied"
         type: string
         default: ""
+      macos_gib:
+        description: "Dual-boot: size in GiB of the 'macos' GPT partition (rewrites board.toml [userdata] last_lba; empty keeps stock geometry)"
+        type: string
+        default: ""
+
 
 permissions:
   contents: read
@@ -141,6 +146,39 @@ jobs:
           ref: f8cd5789f33614fabee0901fbb512b050efbaa58
           path: uefi-sheng
           submodules: false
+      - name: dual-boot patches (macos partition, NativeMetal pin, macos geometry)
+        env:
+          MACOS_GIB: ${{ inputs.macos_gib }}
+          NATIVEMETAL_PIN: cb6ca421255af4d34d3e05e18195835dc6f2e3f8
+        run: |
+          python3 - <<'PYTHON'
+          import os, re
+          from pathlib import Path
+          old = 'static const char wanted[] = "userdata";'
+          new = 'static const char wanted[] = "macos";'
+          hits = [p for p in list(Path('device').rglob('RootLayout.h')) + list(Path('UniXNU').rglob('RootLayout.h')) if old in p.read_text()]
+          for p in hits:
+              p.write_text(p.read_text().replace(old, new))
+              print('macos partition patch:', p)
+          gib = os.environ.get('MACOS_GIB', '').strip()
+          if gib:
+              assert gib.isdigit() and int(gib) > 0, 'macos_gib must be a positive integer'
+              board = Path('device/board.toml')
+              t = board.read_text()
+              pat = re.compile(r'(\["userdata"\]\s*\n"first_lba" = )(\d+)(\s*\n"last_lba" = )(\d+)')
+              m = pat.search(t)
+              assert m, 'board.toml [userdata] block not found'
+              first = int(m.group(2))
+              last = first + int(gib) * 1024 * 1024 * 1024 // 4096 - 1
+              board.write_text(t[:m.start(4)] + str(last) + t[m.end(4):])
+              print('macos geometry: first_lba', first, 'last_lba', m.group(4), '->', last, '(', gib, 'GiB )')
+          PYTHON
+          grep -rn 'wanted\[\]' device UniXNU --include=RootLayout.h || true
+          for d in NativeMetal device/drivers/NativeMetal UniXNU/drivers/NativeMetal; do
+            if [ -d "$d/.git" ] || git -C "$d" rev-parse --git-dir >/dev/null 2>&1; then
+              git -C "$d" checkout -q "$NATIVEMETAL_PIN" && echo "$d -> $(git -C "$d" rev-parse --short HEAD)"
+            fi
+          done
 
       - name: select Xcode
         run: |
@@ -335,3 +373,19 @@ jobs:
             ${{ steps.refs.outputs.work_dir }}/payload/payload.img
             ${{ steps.refs.outputs.work_dir }}/kernel/kernel.macho
             ${{ steps.refs.outputs.work_dir }}/package.manifest.json
+      - name: dual-boot policy inputs
+        if: always() && steps.refs.outputs.uses_seed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: policy-inputs-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}${{ inputs.ram == 'all' && '' || format('-{0}', inputs.ram) }}
+          retention-days: 2
+          if-no-files-found: ignore
+          path: |
+            ${{ steps.refs.outputs.work_dir }}/policies
+            ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
+            ${{ steps.refs.outputs.work_dir }}/userdata/*.json
+      - name: work tree listing
+        if: always()
+        run: |
+          ls -la "${{ steps.refs.outputs.work_dir }}" || true
+          find "${{ steps.refs.outputs.work_dir }}" -maxdepth 2 -name '*.json' -o -maxdepth 2 -name '*.bin' -o -maxdepth 2 -name '*.dbr' | head -60
