@@ -29,6 +29,18 @@ on:
         description: Kernel cache to export
         type: string
         default: ""
+      data_size_gib:
+        description: "Dual-boot: Data volume size in GiB for the macOS seed (rewrites the macOS data_gib; empty keeps the board.toml default)"
+        type: string
+        default: ""
+      macos_first_lba:
+        description: "Dual-boot: first LBA of the 'macos' GPT partition; rewrites board.toml [userdata] first_lba (empty keeps stock geometry)"
+        type: string
+        default: ""
+      macos_last_lba:
+        description: "Dual-boot: last LBA of the 'macos' GPT partition; rewrites board.toml [userdata] last_lba (given together with macos_first_lba)"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -113,6 +125,61 @@ jobs:
           ref: 5ab39e04dc2a06476681588376efde1631f2bb33
           path: uefi-sheng
           submodules: false
+      - name: dual-boot patches (macos partition, NativeMetal pin, macos geometry, Data size)
+        env:
+          MACOS_FIRST_LBA: ${{ inputs.macos_first_lba }}
+          MACOS_LAST_LBA: ${{ inputs.macos_last_lba }}
+          DATA_GIB: ${{ inputs.data_size_gib }}
+          NATIVEMETAL_PIN: cb6ca421255af4d34d3e05e18195835dc6f2e3f8
+        run: |
+          python3 - <<'PYTHON'
+          import os, re
+          from pathlib import Path
+          old = 'static const char wanted[] = "userdata";'
+          new = 'static const char wanted[] = "macos";'
+          hits = [p for p in list(Path('device').rglob('RootLayout.h')) + list(Path('UniXNU').rglob('RootLayout.h')) if old in p.read_text()]
+          for p in hits:
+              p.write_text(p.read_text().replace(old, new))
+              print('macos partition patch:', p)
+          first_in = os.environ.get('MACOS_FIRST_LBA', '').strip()
+          last_in = os.environ.get('MACOS_LAST_LBA', '').strip()
+          board = Path('device/board.toml')
+          t = board.read_text()
+          changed = False
+          if first_in or last_in:
+              # 上游用这两个数算分区容量并拒绝超容量镜像，可写数据区放在分区末尾，必须是 macos 分区的真实起止
+              assert first_in.isdigit() and last_in.isdigit(), 'macos_first_lba / macos_last_lba must both be given as integers'
+              first, last = int(first_in), int(last_in)
+              assert 0 < first <= last < 1 << 32, 'macos_first_lba must be <= macos_last_lba'
+              m = re.search(r'(\["userdata"\]\s*\n"first_lba" = )(\d+)(\s*\n"last_lba" = )(\d+)', t)
+              assert m, 'board.toml [userdata] block not found'
+              t = t[:m.start(2)] + str(first) + t[m.end(2):m.start(4)] + str(last) + t[m.end(4):]
+              changed = True
+              print('macos geometry: first_lba', m.group(2), '->', first, '; last_lba', m.group(4), '->', last,
+                    '(', (last - first + 1) * 4096 / 2**30, 'GiB )')
+          gib = os.environ.get('DATA_GIB', '').strip()
+          if gib:
+              # prepare-macos-install.py 建 Data 种子时直接读 board.toml 里 macOS 覆盖表的 data_gib
+              assert gib.isdigit() and 3 <= int(gib) <= 1024, 'data_size_gib must be an integer from 3 to 1024'
+              m = re.search(r'\["os_overrides"\s*\.\s*"macos-27\.3-26C5035r"\s*\.\s*"payload"\s*\.\s*"runtime"\s*\]', t)
+              assert m, 'macOS payload.runtime table not found in board.toml'
+              i = m.end()
+              m = re.search(r'"data_gib" = (\d+)', t[i:])
+              assert m, 'macOS data_gib not found'
+              s = i + m.start(1)
+              t = t[:s] + gib + t[i + m.end(1):]
+              changed = True
+              print('macOS Data size:', m.group(1), '->', gib, 'GiB')
+          if changed:
+              board.write_text(t)
+          PYTHON
+          grep -rn 'wanted\[\]' device UniXNU --include=RootLayout.h || true
+          for d in NativeMetal device/drivers/NativeMetal UniXNU/drivers/NativeMetal; do
+            if [ -d "$d/.git" ] || git -C "$d" rev-parse --git-dir >/dev/null 2>&1; then
+              git -C "$d" checkout -q "$NATIVEMETAL_PIN" && echo "$d -> $(git -C "$d" rev-parse --short HEAD)"
+            fi
+          done
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.14'
@@ -220,6 +287,10 @@ jobs:
           DEFCONFIG: ${{ steps.refs.outputs.defconfig }}
           UNIXNU_ROOT: ${{ github.workspace }}/UniXNU
         run: |
+          if [ -z "$UNIXNU_LAB_PASSWORD" ]; then
+            export UNIXNU_LAB_PASSWORD="password"
+            echo "::warning::UNIXNU_LAB_PASSWORD is not set; using public default password 'password' for user 'unixnu'. Change it after first login!"
+          fi
           ./unixnu defconfig "$DEFCONFIG" -D ../device --os macos-27
           ./unixnu fetch --os macos-27
           if [ '${{ inputs.root_storage }}' = true ]; then
@@ -275,7 +346,7 @@ jobs:
           name: sheng-macos-27-${{ inputs.page_size }}
           path: artifacts/
           compression-level: 0
-          retention-days: 1
+          retention-days: 2
 
       - uses: actions/upload-artifact@v4
         if: failure()
