@@ -1,0 +1,43 @@
+name: relay-root
+# 只取根镜像的骨架（清单块 + .vroot 校验表），给下载 GitHub 大文件很慢的主机用。
+# ubuntu 机器在 GitHub 自己的网络里，十几 GB 的压缩流边下边解压边丢，只留下几 MB。
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: macos-lab run id that produced the artifact
+        required: true
+        type: string
+      artifact:
+        description: Artifact name
+        default: sheng-macos-27-16k
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  skeleton:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools
+          sparse-checkout-cone-mode: false
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zstd
+          zstd --version
+      - name: Extract root skeleton
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 tools/root_skeleton.py "${{ inputs.run_id }}" "${{ inputs.artifact }}" out/skeleton --repo "${{ github.repository }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-skeleton-${{ inputs.run_id }}
+          path: out/skeleton/
+          retention-days: 2
+          if-no-files-found: error
