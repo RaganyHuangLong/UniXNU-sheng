@@ -184,7 +184,7 @@ jobs:
             fi
           done
 
-      - name: payload scan patch (recovery boot: payload after the vendor ramdisk)
+      - name: payload scan patch (recovery boot, payload after the vendor ramdisk)
         run: |
           python3 device/scripts/dualboot-patch-payload-scan.py UniXNU/package/UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.c
           grep -n 'payload at initrd offset' UniXNU/package/UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.c
