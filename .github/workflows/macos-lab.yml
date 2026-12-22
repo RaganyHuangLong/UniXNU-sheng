@@ -29,6 +29,18 @@ on:
         description: Kernel cache to export
         type: string
         default: ""
+      data_size_gib:
+        description: "Dual-boot: Data volume size in GiB for the macOS seed (rewrites the macOS data_gib; empty keeps the board.toml default)"
+        type: string
+        default: ""
+      macos_first_lba:
+        description: "Dual-boot: first LBA of the 'macos' GPT partition; rewrites board.toml [userdata] first_lba (empty keeps stock geometry)"
+        type: string
+        default: ""
+      macos_last_lba:
+        description: "Dual-boot: last LBA of the 'macos' GPT partition; rewrites board.toml [userdata] last_lba (given together with macos_first_lba)"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -113,6 +125,66 @@ jobs:
           ref: 5ab39e04dc2a06476681588376efde1631f2bb33
           path: uefi-sheng
           submodules: false
+      - name: dual-boot patches (macos partition, NativeMetal pin, macos geometry, Data size)
+        env:
+          MACOS_FIRST_LBA: ${{ inputs.macos_first_lba }}
+          MACOS_LAST_LBA: ${{ inputs.macos_last_lba }}
+          DATA_GIB: ${{ inputs.data_size_gib }}
+          NATIVEMETAL_PIN: 7b8620cbd28a257d87d67d1ce3298dd4ad7f8911
+        run: |
+          python3 - <<'PYTHON'
+          import os, re
+          from pathlib import Path
+          old = 'static const char wanted[] = "userdata";'
+          new = 'static const char wanted[] = "macos";'
+          hits = [p for p in list(Path('device').rglob('RootLayout.h')) + list(Path('UniXNU').rglob('RootLayout.h')) if old in p.read_text()]
+          assert hits, 'RootLayout.h with "userdata" was not found under device/ or UniXNU/ - the macos partition patch did not apply'
+          for p in hits:
+              p.write_text(p.read_text().replace(old, new))
+              print('macos partition patch:', p)
+          first_in = os.environ.get('MACOS_FIRST_LBA', '').strip()
+          last_in = os.environ.get('MACOS_LAST_LBA', '').strip()
+          board = Path('device/board.toml')
+          t = board.read_text()
+          changed = False
+          if first_in or last_in:
+              # 上游用这两个数算分区容量并拒绝超容量镜像，可写数据区放在分区末尾，必须是 macos 分区的真实起止
+              assert first_in.isdigit() and last_in.isdigit(), 'macos_first_lba / macos_last_lba must both be given as integers'
+              first, last = int(first_in), int(last_in)
+              assert 0 < first <= last < 1 << 32, 'macos_first_lba must be <= macos_last_lba'
+              m = re.search(r'(\["userdata"\]\s*\n"first_lba" = )(\d+)(\s*\n"last_lba" = )(\d+)', t)
+              assert m, 'board.toml [userdata] block not found'
+              t = t[:m.start(2)] + str(first) + t[m.end(2):m.start(4)] + str(last) + t[m.end(4):]
+              changed = True
+              print('macos geometry: first_lba', m.group(2), '->', first, '; last_lba', m.group(4), '->', last,
+                    '(', (last - first + 1) * 4096 / 2**30, 'GiB )')
+          gib = os.environ.get('DATA_GIB', '').strip()
+          if gib:
+              # prepare-macos-install.py 建 Data 种子时直接读 board.toml 里 macOS 覆盖表的 data_gib
+              assert gib.isdigit() and 3 <= int(gib) <= 1024, 'data_size_gib must be an integer from 3 to 1024'
+              m = re.search(r'\["os_overrides"\s*\.\s*"macos-27\.3-26C5035r"\s*\.\s*"payload"\s*\.\s*"runtime"\s*\]', t)
+              assert m, 'macOS payload.runtime table not found in board.toml'
+              i = m.end()
+              m = re.search(r'"data_gib" = (\d+)', t[i:])
+              assert m, 'macOS data_gib not found'
+              s = i + m.start(1)
+              t = t[:s] + gib + t[i + m.end(1):]
+              changed = True
+              print('macOS Data size:', m.group(1), '->', gib, 'GiB')
+          if changed:
+              board.write_text(t)
+          PYTHON
+          grep -rn 'wanted\[\]' device UniXNU --include=RootLayout.h || true
+          for d in NativeMetal device/drivers/NativeMetal UniXNU/drivers/NativeMetal; do
+            if [ -d "$d/.git" ] || git -C "$d" rev-parse --git-dir >/dev/null 2>&1; then
+              # actions/checkout 是浅克隆，要钉的旧版本不在本地：先按提交号单独取，取不到就加深历史再找
+              if ! git -C "$d" cat-file -e "$NATIVEMETAL_PIN^{commit}" 2>/dev/null; then
+                git -C "$d" fetch -q --depth=1 origin "$NATIVEMETAL_PIN" || git -C "$d" fetch -q --deepen=50 origin main
+              fi
+              git -C "$d" checkout -q "$NATIVEMETAL_PIN" && echo "$d -> $(git -C "$d" rev-parse --short HEAD)"
+            fi
+          done
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.14'
@@ -214,12 +286,26 @@ jobs:
             ${{ steps.refs.outputs.work_dir }}/tree/.cache/fakeroot
             ${{ steps.refs.outputs.work_dir }}/tree/build/xnu
 
+      - name: Preserve the installed Data seed (rebuild keeps the existing Data volume)
+        env:
+          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
+        run: |
+          # 数据种子每次构建都会重新生成（数据卷编号是随机的），数据卷的覆盖层认的是种子的哈希；
+          # 沿用平板上已装好的那一次的种子，重启后原来的数据才续得上（prepare-macos-install.py 见文件已存在就不会重建）
+          mkdir -p "$WORK_DIR/runtime"
+          cp device/preserved/data.dbr "$WORK_DIR/runtime/data.dbr"
+          echo "preserved seed sha256 $(shasum -a 256 "$WORK_DIR/runtime/data.dbr" | cut -d' ' -f1)"
+
       - name: Prepare installation
         working-directory: UniXNU
         env:
           DEFCONFIG: ${{ steps.refs.outputs.defconfig }}
           UNIXNU_ROOT: ${{ github.workspace }}/UniXNU
         run: |
+          if [ -z "$UNIXNU_LAB_PASSWORD" ]; then
+            export UNIXNU_LAB_PASSWORD="password"
+            echo "::warning::UNIXNU_LAB_PASSWORD is not set; using public default password 'password' for user 'unixnu'. Change it after first login!"
+          fi
           ./unixnu defconfig "$DEFCONFIG" -D ../device --os macos-27
           ./unixnu fetch --os macos-27
           if [ '${{ inputs.root_storage }}' = true ]; then
@@ -227,6 +313,20 @@ jobs:
           else
             python3 ../device/scripts/prepare-macos-install.py --reuse-policies
           fi
+
+      - name: Preserve the installed root policies (the new kernel must trust the installed root image)
+        env:
+          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
+        run: |
+          # 根卷的签名头是每次构建现签的；平板上的系统镜像用的是现役那次构建的密钥。
+          # 把现役启动镜像里的公钥和三个签名头交给本次构建（核心仓 root_policies.prepare 会优先用
+          # tree/build/verified-root-<版本>/ 下的策略），新内核才认平板上已刷进去的系统镜像
+          PROFILE=$(basename "$(dirname "$WORK_DIR")")
+          DEST="$WORK_DIR/tree/build/verified-root-${PROFILE##*-}"
+          mkdir -p "$DEST"
+          cp -R device/preserved/policies/. "$DEST/"
+          rm -f "$DEST/IMPORTED.json"
+          ls -la "$DEST"/*
 
       - name: Build images
         id: build-images
@@ -270,12 +370,23 @@ jobs:
             zstd -T0 -3 --sparse "$WORK_DIR/userdata/userdata-root.img" -o artifacts/userdata-root.img.zst
           fi
 
+      - name: Verify the rebuild keeps the installed seed and policies
+        run: |
+          # 新启动镜像里的公钥必须是现役那把，产物里的 data.dbr 必须和现役的逐字节相同，否则这次构建不能用
+          python3 -m venv "$RUNNER_TEMP/pv" && "$RUNNER_TEMP/pv/bin/pip" install -q --disable-pip-version-check uefi_firmware
+          "$RUNNER_TEMP/pv/bin/python" -I device/preserved/extract_policies.py --boot artifacts/boot-16gb.img \
+            --shipped device/scripts/policies/macos-27.3-26C5035r --out "$RUNNER_TEMP/extracted" > "$RUNNER_TEMP/extract.log"
+          cat "$RUNNER_TEMP/extract.log"
+          test "$(sed -n 's/^公钥摘要 \([0-9a-f]*\)….*/\1/p' "$RUNNER_TEMP/extract.log")" = "bef7eb8f61ae5016"
+          test "$(shasum -a 256 artifacts/data.dbr | cut -d' ' -f1)" = "b7b1e56b02ede5219d2bfba23b19da7d64302f0b21462b96104f171c4aa939c1"
+          echo "rebuild keeps the installed seed and root policies"
+
       - uses: actions/upload-artifact@v4
         with:
           name: sheng-macos-27-${{ inputs.page_size }}
           path: artifacts/
           compression-level: 0
-          retention-days: 1
+          retention-days: 2
 
       - uses: actions/upload-artifact@v4
         if: failure()
