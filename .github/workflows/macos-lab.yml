@@ -285,6 +285,16 @@ jobs:
             ${{ steps.refs.outputs.work_dir }}/tree/.cache/fakeroot
             ${{ steps.refs.outputs.work_dir }}/tree/build/xnu
 
+      - name: Preserve the installed Data seed (rebuild keeps the existing Data volume)
+        env:
+          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
+        run: |
+          # 数据种子每次构建都会重新生成（数据卷编号是随机的），数据卷的覆盖层认的是种子的哈希；
+          # 沿用平板上已装好的那一次的种子，重启后原来的数据才续得上（prepare-macos-install.py 见文件已存在就不会重建）
+          mkdir -p "$WORK_DIR/runtime"
+          cp device/preserved/data.dbr "$WORK_DIR/runtime/data.dbr"
+          echo "preserved seed sha256 $(shasum -a 256 "$WORK_DIR/runtime/data.dbr" | cut -d' ' -f1)"
+
       - name: Prepare installation
         working-directory: UniXNU
         env:
@@ -302,6 +312,20 @@ jobs:
           else
             python3 ../device/scripts/prepare-macos-install.py --reuse-policies
           fi
+
+      - name: Preserve the installed root policies (the new kernel must trust the installed root image)
+        env:
+          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
+        run: |
+          # 根卷的签名头是每次构建现签的；平板上的系统镜像用的是现役那次构建的密钥。
+          # 把现役启动镜像里的公钥和三个签名头交给本次构建（核心仓 root_policies.prepare 会优先用
+          # tree/build/verified-root-<版本>/ 下的策略），新内核才认平板上已刷进去的系统镜像
+          PROFILE=$(basename "$(dirname "$WORK_DIR")")
+          DEST="$WORK_DIR/tree/build/verified-root-${PROFILE##*-}"
+          mkdir -p "$DEST"
+          cp -R device/preserved/policies/. "$DEST/"
+          rm -f "$DEST/IMPORTED.json"
+          ls -la "$DEST"/*
 
       - name: Build images
         id: build-images
@@ -344,6 +368,17 @@ jobs:
             cp "$WORK_DIR/userdata/userdata-root.json" artifacts/
             zstd -T0 -3 --sparse "$WORK_DIR/userdata/userdata-root.img" -o artifacts/userdata-root.img.zst
           fi
+
+      - name: Verify the rebuild keeps the installed seed and policies
+        run: |
+          # 新启动镜像里的公钥必须是现役那把，产物里的 data.dbr 必须和现役的逐字节相同，否则这次构建不能用
+          python3 -m venv "$RUNNER_TEMP/pv" && "$RUNNER_TEMP/pv/bin/pip" install -q --disable-pip-version-check uefi_firmware
+          "$RUNNER_TEMP/pv/bin/python" -I device/preserved/extract_policies.py --boot artifacts/boot-16gb.img \
+            --shipped device/scripts/policies/macos-27.3-26C5035r --out "$RUNNER_TEMP/extracted" > "$RUNNER_TEMP/extract.log"
+          cat "$RUNNER_TEMP/extract.log"
+          test "$(sed -n 's/^公钥摘要 \([0-9a-f]*\)….*/\1/p' "$RUNNER_TEMP/extract.log")" = "bef7eb8f61ae5016"
+          test "$(shasum -a 256 artifacts/data.dbr | cut -d' ' -f1)" = "b7b1e56b02ede5219d2bfba23b19da7d64302f0b21462b96104f171c4aa939c1"
+          echo "rebuild keeps the installed seed and root policies"
 
       - uses: actions/upload-artifact@v4
         with:
