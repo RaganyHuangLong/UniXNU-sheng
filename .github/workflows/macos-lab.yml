@@ -130,7 +130,7 @@ jobs:
           MACOS_FIRST_LBA: ${{ inputs.macos_first_lba }}
           MACOS_LAST_LBA: ${{ inputs.macos_last_lba }}
           DATA_GIB: ${{ inputs.data_size_gib }}
-          NATIVEMETAL_PIN: cb6ca421255af4d34d3e05e18195835dc6f2e3f8
+          NATIVEMETAL_PIN: 7b8620cbd28a257d87d67d1ce3298dd4ad7f8911
         run: |
           python3 - <<'PYTHON'
           import os, re
