@@ -1,0 +1,118 @@
+name: sheng firmware only
+
+# Only the UEFI firmware (with the dual-boot payload scan patch) and a firmware-only boot image.
+# For when macos-26 hosted runners are in short supply: the firmware step needs neither Xcode 26 nor the
+# kernel, so it can run on any macOS runner label (default: the Intel "large" runner).
+
+on:
+  workflow_dispatch:
+    inputs:
+      core_ref:
+        description: UniXNU core branch or commit (empty matches main)
+        type: string
+        default: ""
+      runner:
+        description: Runs-on label of a macOS runner
+        type: string
+        default: "macos-latest-large"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: firmware-only-${{ github.ref }}-${{ inputs.runner }}
+  cancel-in-progress: false
+
+jobs:
+  firmware:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 180
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      GITHUB_TOKEN: ${{ github.token }}
+      UNIXNU_PAGE_SIZE: "16384"
+      UNIXNU_GPU_BACKEND: native
+      UNIXNU_UNIQUE_CHIP_ID: "00000001"
+      SHENG_RAM_GB: "16"
+      UNIXNU_FIRMWARE_DEFINES: "SHENG_RAM_GB=16"
+    steps:
+      - name: Resolve core ref
+        id: refs
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.core_ref }}" ]; then CORE_REF="${{ inputs.core_ref }}"; else CORE_REF=main; fi
+          echo "core_ref=$CORE_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out device sources
+        uses: actions/checkout@v4
+        with:
+          path: device
+          submodules: recursive
+      - name: Check out core sources
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ steps.refs.outputs.core_ref }}
+          path: UniXNU
+          submodules: recursive
+      - name: Check out firmware sources
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: 5ab39e04dc2a06476681588376efde1631f2bb33
+          path: uefi-sheng
+          submodules: false
+
+      - name: payload scan patch (recovery boot, payload after the vendor ramdisk)
+        run: |
+          python3 device/scripts/dualboot-patch-payload-scan.py UniXNU/package/UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.c
+          grep -n 'payload at initrd offset' UniXNU/package/UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.c
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+
+      - name: Install build tools
+        run: |
+          brew install dtc llvm lld
+          LLVM_PREFIX=$(brew --prefix llvm)
+          LLD_PREFIX=$(brew --prefix lld)
+          echo "$LLVM_PREFIX/bin" >> "$GITHUB_PATH"
+          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
+          clang --version | head -1
+          dtc --version
+
+      - name: defconfig
+        working-directory: UniXNU
+        run: ./unixnu defconfig sheng_macos_defconfig -D ../device --os macos-27
+
+      - name: Build firmware and a firmware-only boot image
+        working-directory: UniXNU
+        run: |
+          ./unixnu build firmware -D ../device --os macos-27 --uefi ../uefi-sheng
+          ./unixnu bootimg -D ../device --os macos-27 --uefi ../uefi-sheng --ramdisk none -o "$(pwd)/out/boot-firmware-only.img"
+          ls -la out/boot-firmware-only.img
+
+      - name: Stage artifacts
+        if: always()
+        run: |
+          mkdir -p artifacts
+          [ -f UniXNU/out/boot-firmware-only.img ] && cp UniXNU/out/boot-firmware-only.img artifacts/
+          for fd in uefi-sheng/Build/shengPkg/*_CLANGPDB/FV/SILICIUM_UEFI.fd; do
+            [ -f "$fd" ] && cp "$fd" "artifacts/$(basename "$(dirname "$(dirname "$fd")")")-SILICIUM_UEFI.fd"
+          done
+          find UniXNU/out/sheng -path '*/logs/*' -name '*.log' -size -20M -exec cp {} artifacts/ \; 2>/dev/null || true
+          ls -la artifacts/
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sheng-firmware-only
+          path: artifacts/
+          retention-days: 2
